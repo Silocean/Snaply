@@ -379,6 +379,12 @@ private final class WindowOverlay: NSView {
 
 // MARK: - Floating editor
 
+/// 无边框面板默认不能成为 key window，文字输入会失效。
+private final class EditorPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     let image: NSImage
     let pixels: CGSize
@@ -386,7 +392,7 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     let anchorRect: NSRect
     var onClose: (() -> Void)?
 
-    private let panel: NSPanel
+    private let panel: EditorPanel
     private let canvas: ShotCanvas
     private var toolButtons: [(DrawTool, NSButton)] = []
     private var colorButtons: [(NSColor, NSButton)] = []
@@ -402,7 +408,7 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         self.suggestedURL = shot.suggestedURL
         self.anchorRect = shot.anchorRect
         canvas = ShotCanvas(image: shot.image, pixels: pixelSize(of: shot.image))
-        panel = NSPanel(
+        panel = EditorPanel(
             contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
             styleMask: [.borderless],
             backing: .buffered,
@@ -425,6 +431,7 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         panel.delegate = self
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isOpaque = false
@@ -540,6 +547,12 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     func endMove() {
         moveDragOrigin = nil
         panel.invalidateCursorRects(for: canvas)
+    }
+
+    func prepareTextInput() {
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
     }
 
     private func layoutInPlace() {
@@ -968,18 +981,26 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     }
 
     func beginText(at viewPoint: NSPoint) {
+        editor?.prepareTextInput()
         let field = NSTextField(frame: NSRect(x: viewPoint.x, y: viewPoint.y - 14, width: 280, height: 28))
         field.font = .systemFont(ofSize: 20, weight: .semibold)
         field.textColor = color
         field.backgroundColor = NSColor.black.withAlphaComponent(0.35)
+        field.isEditable = true
+        field.isSelectable = true
         field.isBezeled = false
         field.isBordered = false
         field.focusRingType = .none
         field.drawsBackground = true
         field.delegate = self
         addSubview(field)
-        window?.makeFirstResponder(field)
         textField = field
+        window?.makeKeyAndOrderFront(nil)
+        // 延后一拍，等面板真正成为 key 后再抢焦点，否则输入会落到别处。
+        DispatchQueue.main.async { [weak self, weak field] in
+            guard let self, let field, self.textField === field else { return }
+            self.window?.makeFirstResponder(field)
+        }
     }
 
     func commitText() {
@@ -1011,10 +1032,18 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if textField != nil {
+            textField?.removeFromSuperview()
+            textField = nil
+            needsDisplay = true
+            window?.makeFirstResponder(self)
+            return
+        }
         editor?.closeShot(sender)
     }
 
     override func keyDown(with event: NSEvent) {
+        if textField != nil { return }
         if event.keyCode == 49 {
             spaceDown = true
             window?.invalidateCursorRects(for: self)
