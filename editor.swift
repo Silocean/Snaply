@@ -10,7 +10,14 @@ enum Mark {
 }
 
 enum DrawTool {
-    case rect, oval, arrow, pen, text
+    case move, rect, oval, arrow, pen, text
+}
+
+struct ShotItem {
+    var image: NSImage
+    var suggestedURL: URL
+    /// AppKit 全局坐标：截图在屏幕上的位置（点），编辑器就地贴在这里。
+    var anchorRect: NSRect
 }
 
 func imagePoint(view: CGPoint, imageRect: CGRect, imageSize: CGSize) -> CGPoint {
@@ -28,12 +35,42 @@ func pixelSize(of image: NSImage) -> CGSize {
     return image.size
 }
 
+func primaryScreen() -> NSScreen {
+    NSScreen.screens.first { $0.frame.origin == .zero } ?? NSScreen.main ?? NSScreen.screens[0]
+}
+
+/// AppKit（左下原点）→ screencapture / Quartz（主屏左上原点）。
+func quartzRect(fromCocoa rect: NSRect) -> CGRect {
+    let primary = primaryScreen()
+    return CGRect(
+        x: rect.minX,
+        y: primary.frame.maxY - rect.maxY,
+        width: rect.width,
+        height: rect.height
+    )
+}
+
+func cocoaRect(fromQuartz rect: CGRect) -> NSRect {
+    let primary = primaryScreen()
+    return NSRect(
+        x: rect.minX,
+        y: primary.frame.maxY - rect.maxY,
+        width: rect.width,
+        height: rect.height
+    )
+}
+
+func screencaptureR(_ cocoa: NSRect) -> String {
+    let q = quartzRect(fromCocoa: cocoa)
+    return "\(Int(q.minX.rounded())),\(Int(q.minY.rounded())),\(Int(q.width.rounded())),\(Int(q.height.rounded()))"
+}
+
 var openEditors: [ShotEditor] = []
 var editorOwnsRunLoop = false
 
-func showEditors(_ shots: [(NSImage, URL)]) {
-    for (image, url) in shots {
-        let editor = ShotEditor(image: image, suggestedURL: url)
+func showEditors(_ shots: [ShotItem]) {
+    for shot in shots {
+        let editor = ShotEditor(shot: shot)
         openEditors.append(editor)
         editor.onClose = { [weak editor] in
             guard let editor else { return }
@@ -52,57 +89,359 @@ func showEditors(_ shots: [(NSImage, URL)]) {
     }
 }
 
+// MARK: - Region / window pickers
+
+func pickRegion() -> NSRect? {
+    let picker = RegionPicker()
+    return picker.run()
+}
+
+func pickWindow() -> (id: CGWindowID, bounds: NSRect)? {
+    let picker = WindowPicker()
+    return picker.run()
+}
+
+private final class RegionPicker {
+    private var windows: [NSWindow] = []
+    private var result: NSRect?
+    private var done = false
+    private var dragStart: NSPoint?
+    private var dragCurrent: NSPoint?
+    private weak var activeOverlay: RegionOverlay?
+
+    func run() -> NSRect? {
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.activate(ignoringOtherApps: true)
+        for screen in NSScreen.screens {
+            let overlay = RegionOverlay(frame: screen.frame)
+            overlay.picker = self
+            let window = NSWindow(
+                contentRect: screen.frame,
+                styleMask: .borderless,
+                backing: .buffered,
+                defer: false,
+                screen: screen
+            )
+            window.contentView = overlay
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.level = .screenSaver
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.ignoresMouseEvents = false
+            window.setFrame(screen.frame, display: true)
+            window.makeKeyAndOrderFront(nil)
+            windows.append(window)
+        }
+        windows.first?.makeKeyAndOrderFront(nil)
+        while !done {
+            while let event = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.05), inMode: .default, dequeue: true) {
+                NSApp.sendEvent(event)
+            }
+        }
+        windows.forEach { $0.orderOut(nil) }
+        windows.removeAll()
+        return result
+    }
+
+    fileprivate func cancel() {
+        result = nil
+        done = true
+    }
+
+    fileprivate func beginDrag(at point: NSPoint, overlay: RegionOverlay) {
+        dragStart = point
+        dragCurrent = point
+        activeOverlay = overlay
+        refreshOverlays()
+    }
+
+    fileprivate func drag(to point: NSPoint) {
+        dragCurrent = point
+        refreshOverlays()
+    }
+
+    fileprivate func endDrag(at point: NSPoint) {
+        dragCurrent = point
+        defer {
+            dragStart = nil
+            dragCurrent = nil
+            activeOverlay = nil
+        }
+        guard let start = dragStart else { return }
+        let rect = box(start, point)
+        guard rect.width >= 4, rect.height >= 4 else { return }
+        result = rect
+        done = true
+    }
+
+    private func refreshOverlays() {
+        let selection: NSRect?
+        if let start = dragStart, let current = dragCurrent {
+            selection = box(start, current)
+        } else {
+            selection = nil
+        }
+        for window in windows {
+            (window.contentView as? RegionOverlay)?.selection = selection
+            window.contentView?.needsDisplay = true
+        }
+    }
+}
+
+private final class RegionOverlay: NSView {
+    weak var picker: RegionPicker?
+    var selection: NSRect?
+
+    override var acceptsFirstResponder: Bool { true }
+    override var isFlipped: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        window?.makeFirstResponder(self)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(rect: bounds)
+        if let selection, let window {
+            path.append(NSBezierPath(rect: window.convertFromScreen(selection)))
+            path.windingRule = .evenOdd
+        }
+        NSColor.black.withAlphaComponent(0.45).setFill()
+        path.fill()
+        if let selection, let window {
+            let local = window.convertFromScreen(selection)
+            NSColor.systemRed.setStroke()
+            let border = NSBezierPath(rect: local.insetBy(dx: 0.5, dy: 0.5))
+            border.lineWidth = 1
+            border.stroke()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let screenPoint = window!.convertToScreen(NSRect(origin: convert(event.locationInWindow, from: nil), size: .zero)).origin
+        picker?.beginDrag(at: screenPoint, overlay: self)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let screenPoint = window!.convertToScreen(NSRect(origin: convert(event.locationInWindow, from: nil), size: .zero)).origin
+        picker?.drag(to: screenPoint)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let screenPoint = window!.convertToScreen(NSRect(origin: convert(event.locationInWindow, from: nil), size: .zero)).origin
+        picker?.endDrag(at: screenPoint)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        picker?.cancel()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { picker?.cancel(); return }
+        super.keyDown(with: event)
+    }
+}
+
+private final class WindowPicker {
+    private var windows: [NSWindow] = []
+    private var result: (CGWindowID, NSRect)?
+    private var done = false
+    private var highlight: NSRect?
+
+    func run() -> (id: CGWindowID, bounds: NSRect)? {
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.activate(ignoringOtherApps: true)
+        for screen in NSScreen.screens {
+            let overlay = WindowOverlay(frame: screen.frame)
+            overlay.picker = self
+            let window = NSWindow(
+                contentRect: screen.frame,
+                styleMask: .borderless,
+                backing: .buffered,
+                defer: false,
+                screen: screen
+            )
+            window.contentView = overlay
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.level = .screenSaver
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.acceptsMouseMovedEvents = true
+            window.setFrame(screen.frame, display: true)
+            window.makeKeyAndOrderFront(nil)
+            windows.append(window)
+        }
+        while !done {
+            while let event = NSApp.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.05), inMode: .default, dequeue: true) {
+                NSApp.sendEvent(event)
+            }
+        }
+        windows.forEach { $0.orderOut(nil) }
+        windows.removeAll()
+        if let result { return (result.0, result.1) }
+        return nil
+    }
+
+    fileprivate func cancel() {
+        result = nil
+        done = true
+    }
+
+    fileprivate func move(to screenPoint: NSPoint) {
+        guard let hit = windowUnder(screenPoint) else {
+            highlight = nil
+            refresh()
+            return
+        }
+        highlight = hit.bounds
+        refresh()
+    }
+
+    fileprivate func click(at screenPoint: NSPoint) {
+        guard let hit = windowUnder(screenPoint) else { return }
+        result = (hit.id, hit.bounds)
+        done = true
+    }
+
+    private func refresh() {
+        for window in windows {
+            (window.contentView as? WindowOverlay)?.highlight = highlight
+            window.contentView?.needsDisplay = true
+        }
+    }
+
+    private func windowUnder(_ point: NSPoint) -> (id: CGWindowID, bounds: NSRect)? {
+        let qPoint = quartzRect(fromCocoa: NSRect(origin: point, size: NSSize(width: 1, height: 1)))
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for entry in info {
+            let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            guard layer == 0 else { continue }
+            if let owner = entry[kCGWindowOwnerName as String] as? String, owner == "Snaply" { continue }
+            guard let idNum = entry[kCGWindowNumber as String] as? NSNumber,
+                  let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+                  let x = (boundsDict["X"] as? NSNumber)?.doubleValue,
+                  let y = (boundsDict["Y"] as? NSNumber)?.doubleValue,
+                  let w = (boundsDict["Width"] as? NSNumber)?.doubleValue,
+                  let h = (boundsDict["Height"] as? NSNumber)?.doubleValue else { continue }
+            let quartz = CGRect(x: x, y: y, width: w, height: h)
+            if quartz.contains(CGPoint(x: qPoint.minX, y: qPoint.minY)) {
+                return (CGWindowID(idNum.uint32Value), cocoaRect(fromQuartz: quartz))
+            }
+        }
+        return nil
+    }
+}
+
+private final class WindowOverlay: NSView {
+    weak var picker: WindowPicker?
+    var highlight: NSRect?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        window?.makeFirstResponder(self)
+        window?.acceptsMouseMovedEvents = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.25).setFill()
+        bounds.fill()
+        guard let highlight, let window else { return }
+        let local = window.convertFromScreen(highlight)
+        NSColor.systemBlue.withAlphaComponent(0.2).setFill()
+        local.fill()
+        NSColor.systemBlue.setStroke()
+        let border = NSBezierPath(rect: local.insetBy(dx: 0.5, dy: 0.5))
+        border.lineWidth = 2
+        border.stroke()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let screenPoint = window!.convertToScreen(NSRect(origin: convert(event.locationInWindow, from: nil), size: .zero)).origin
+        picker?.move(to: screenPoint)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let screenPoint = window!.convertToScreen(NSRect(origin: convert(event.locationInWindow, from: nil), size: .zero)).origin
+        picker?.click(at: screenPoint)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        picker?.cancel()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { picker?.cancel(); return }
+        super.keyDown(with: event)
+    }
+}
+
+// MARK: - Floating editor
+
 final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     let image: NSImage
     let pixels: CGSize
     let suggestedURL: URL
+    let anchorRect: NSRect
     var onClose: (() -> Void)?
 
-    private let window: NSWindow
+    private let panel: NSPanel
     private let canvas: ShotCanvas
     private var toolButtons: [(DrawTool, NSButton)] = []
     private var colorButtons: [(NSColor, NSButton)] = []
     private let statusLabel = NSTextField(labelWithString: "")
+    private var shieldWindows: [NSWindow] = []
     private var closed = false
+    private let toolbarHeight: CGFloat = 46
+    private var moveDragOrigin: NSPoint?
 
-    init(image: NSImage, suggestedURL: URL) {
-        self.image = image
-        self.pixels = pixelSize(of: image)
-        self.suggestedURL = suggestedURL
-        canvas = ShotCanvas(image: image, pixels: pixelSize(of: image))
-        window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 480),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+    init(shot: ShotItem) {
+        self.image = shot.image
+        self.pixels = pixelSize(of: shot.image)
+        self.suggestedURL = shot.suggestedURL
+        self.anchorRect = shot.anchorRect
+        canvas = ShotCanvas(image: shot.image, pixels: pixelSize(of: shot.image))
+        panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         super.init()
         canvas.editor = self
-        buildWindow()
+        buildPanel()
     }
 
     func show() {
-        fitWindow()
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        window.orderFrontRegardless()
-        window.makeFirstResponder(canvas)
+        showShields()
+        layoutInPlace()
+        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        panel.makeFirstResponder(canvas)
     }
 
-    private func buildWindow() {
-        window.title = "编辑截图"
-        window.delegate = self
-        window.isReleasedWhenClosed = false
-        window.level = .floating
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.minSize = NSSize(width: 760, height: 420)
-        window.appearance = NSAppearance(named: .darkAqua)
+    private func buildPanel() {
+        panel.delegate = self
+        panel.isReleasedWhenClosed = false
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = false
+        panel.appearance = NSAppearance(named: .darkAqua)
 
         let toolbar = NSStackView()
         toolbar.orientation = .horizontal
         toolbar.alignment = .centerY
         toolbar.spacing = 6
         toolbar.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        toolbar.wantsLayer = true
+        toolbar.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 0.92).cgColor
+        toolbar.layer?.cornerRadius = 8
 
         func tool(_ title: String, _ tool: DrawTool) -> NSButton {
             let button = NSButton(title: title, target: self, action: #selector(pickTool(_:)))
@@ -112,6 +451,7 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             toolButtons.append((tool, button))
             return button
         }
+        toolbar.addArrangedSubview(tool("移动", .move))
         toolbar.addArrangedSubview(tool("矩形", .rect))
         toolbar.addArrangedSubview(tool("椭圆", .oval))
         toolbar.addArrangedSubview(tool("箭头", .arrow))
@@ -141,52 +481,156 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         let copy = NSButton(title: "复制", target: self, action: #selector(copyShot(_:)))
         let save = NSButton(title: "保存", target: self, action: #selector(saveShot(_:)))
         let close = NSButton(title: "关闭", target: self, action: #selector(closeShot(_:)))
-        toolbar.addArrangedSubview(undo)
-        toolbar.addArrangedSubview(copy)
-        toolbar.addArrangedSubview(save)
-        toolbar.addArrangedSubview(close)
+        for button in [undo, copy, save, close] {
+            button.bezelStyle = .rounded
+            toolbar.addArrangedSubview(button)
+        }
         statusLabel.font = .systemFont(ofSize: 12)
         statusLabel.textColor = .secondaryLabelColor
         toolbar.addArrangedSubview(statusLabel)
 
         let content = NSView()
+        content.wantsLayer = true
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         canvas.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(toolbar)
+        canvas.wantsLayer = true
+        canvas.layer?.shadowColor = NSColor.black.cgColor
+        canvas.layer?.shadowOpacity = 0.35
+        canvas.layer?.shadowRadius = 8
+        canvas.layer?.shadowOffset = CGSize(width: 0, height: -2)
         content.addSubview(canvas)
+        content.addSubview(toolbar)
+
+        let imageW = max(anchorRect.width, 1)
+        let imageH = max(anchorRect.height, 1)
         NSLayoutConstraint.activate([
-            toolbar.topAnchor.constraint(equalTo: content.topAnchor),
-            toolbar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 46),
-            canvas.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
-            canvas.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            canvas.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            canvas.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            canvas.topAnchor.constraint(equalTo: content.topAnchor),
+            canvas.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            canvas.widthAnchor.constraint(equalToConstant: imageW),
+            canvas.heightAnchor.constraint(equalToConstant: imageH),
+            toolbar.topAnchor.constraint(equalTo: canvas.bottomAnchor, constant: 8),
+            toolbar.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            toolbar.heightAnchor.constraint(equalToConstant: toolbarHeight),
+            toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor),
+            toolbar.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor),
+            toolbar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
-        window.contentView = content
-        canvas.tool = .rect
+        panel.contentView = content
+        canvas.tool = .move
         canvas.color = .systemRed
         refreshChrome()
     }
 
-    private func fitWindow() {
-        let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-        let maxW = visible.width * 0.86
-        let maxH = visible.height * 0.86 - 46
-        var width = pixels.width
-        var height = pixels.height
-        let fit = min(1, min(maxW / max(width, 1), maxH / max(height, 1)))
-        width *= fit
-        height *= fit
-        window.setContentSize(NSSize(width: max(width, 760), height: max(height, 320) + 46))
+    func beginMove(at screenPoint: NSPoint) {
+        moveDragOrigin = screenPoint
+        NSCursor.closedHand.set()
+    }
+
+    func continueMove(to screenPoint: NSPoint) {
+        guard let origin = moveDragOrigin else { return }
+        let dx = screenPoint.x - origin.x
+        let dy = screenPoint.y - origin.y
+        moveDragOrigin = screenPoint
+        var frame = panel.frame
+        frame.origin.x += dx
+        frame.origin.y += dy
+        panel.setFrame(frame, display: true)
+    }
+
+    func endMove() {
+        moveDragOrigin = nil
+        panel.invalidateCursorRects(for: canvas)
+    }
+
+    private func layoutInPlace() {
+        let imageW = max(anchorRect.width, 1)
+        let imageH = max(anchorRect.height, 1)
+        let toolbarW: CGFloat = 560
+        let contentW = max(imageW, toolbarW)
+        let gap: CGFloat = 8
+        let contentH = imageH + gap + toolbarHeight
+
+        guard let content = panel.contentView,
+              let canvasView = content.subviews.first,
+              let toolbar = content.subviews.last else { return }
+
+        let screen = NSScreen.screens.first {
+            NSMouseInRect(NSPoint(x: anchorRect.midX, y: anchorRect.midY), $0.frame, false)
+        } ?? NSScreen.main ?? primaryScreen()
+        let visible = screen.visibleFrame
+
+        // Prefer toolbar under the shot; flip above if it would leave the visible area.
+        let toolbarBelow = anchorRect.minY - gap - toolbarHeight >= visible.minY
+        content.constraints.forEach { content.removeConstraint($0) }
+        canvasView.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+
+        if toolbarBelow {
+            NSLayoutConstraint.activate([
+                canvasView.topAnchor.constraint(equalTo: content.topAnchor),
+                canvasView.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                canvasView.widthAnchor.constraint(equalToConstant: imageW),
+                canvasView.heightAnchor.constraint(equalToConstant: imageH),
+                toolbar.topAnchor.constraint(equalTo: canvasView.bottomAnchor, constant: gap),
+                toolbar.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                toolbar.heightAnchor.constraint(equalToConstant: toolbarHeight),
+                toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor),
+                toolbar.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor),
+                toolbar.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                toolbar.topAnchor.constraint(equalTo: content.topAnchor),
+                toolbar.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                toolbar.heightAnchor.constraint(equalToConstant: toolbarHeight),
+                toolbar.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor),
+                toolbar.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor),
+                canvasView.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: gap),
+                canvasView.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+                canvasView.widthAnchor.constraint(equalToConstant: imageW),
+                canvasView.heightAnchor.constraint(equalToConstant: imageH),
+                canvasView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            ])
+        }
+
+        var panelX = anchorRect.minX + (imageW - contentW) / 2
+        panelX = min(max(panelX, visible.minX), max(visible.minX, visible.maxX - contentW))
+        let panelY = toolbarBelow
+            ? anchorRect.minY - gap - toolbarHeight
+            : anchorRect.minY
+        panel.setFrame(NSRect(x: panelX, y: panelY, width: contentW, height: contentH), display: true)
+    }
+
+    private func showShields() {
+        for screen in NSScreen.screens {
+            let shield = NSWindow(
+                contentRect: screen.frame,
+                styleMask: .borderless,
+                backing: .buffered,
+                defer: false,
+                screen: screen
+            )
+            let view = ShieldView(frame: screen.frame)
+            view.onClick = { [weak self] in self?.closeShot(nil) }
+            shield.contentView = view
+            shield.isOpaque = false
+            shield.backgroundColor = .clear
+            shield.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
+            shield.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            shield.ignoresMouseEvents = false
+            shield.setFrame(screen.frame, display: true)
+            shield.orderFront(nil)
+            shieldWindows.append(shield)
+        }
+    }
+
+    private func dismissShields() {
+        shieldWindows.forEach { $0.orderOut(nil) }
+        shieldWindows.removeAll()
     }
 
     func fittedRect(in bounds: NSRect) -> NSRect {
-        guard pixels.width > 0, pixels.height > 0 else { return bounds }
-        let scale = min(bounds.width / pixels.width, bounds.height / pixels.height)
-        let size = CGSize(width: pixels.width * scale, height: pixels.height * scale)
-        return NSRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
+        bounds
     }
 
     func refreshChrome() {
@@ -198,7 +642,7 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         for (color, button) in colorButtons {
             button.state = color === canvas.color ? .on : .off
         }
-        window.invalidateCursorRects(for: canvas)
+        panel.invalidateCursorRects(for: canvas)
     }
 
     func note(_ text: String) {
@@ -240,13 +684,13 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     @objc func saveShot(_ sender: Any?) {
         canvas.commitText()
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.canCreateDirectories = true
-        panel.directoryURL = suggestedURL.deletingLastPathComponent()
-        panel.nameFieldStringValue = suggestedURL.lastPathComponent
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let self, let url = panel.url, let rep = self.canvas.renderedRep(),
+        let save = NSSavePanel()
+        save.allowedContentTypes = [.png]
+        save.canCreateDirectories = true
+        save.directoryURL = suggestedURL.deletingLastPathComponent()
+        save.nameFieldStringValue = suggestedURL.lastPathComponent
+        save.beginSheetModal(for: panel) { [weak self] response in
+            guard response == .OK, let self, let url = save.url, let rep = self.canvas.renderedRep(),
                   let png = rep.representation(using: .png, properties: [:]) else { return }
             do {
                 try png.write(to: url)
@@ -259,14 +703,28 @@ final class ShotEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     }
 
     @objc func closeShot(_ sender: Any?) {
-        window.close()
+        panel.close()
     }
 
     func windowWillClose(_ notification: Notification) {
         guard !closed else { return }
         closed = true
+        dismissShields()
         canvas.commitText()
         onClose?()
+    }
+}
+
+private final class ShieldView: NSView {
+    var onClick: (() -> Void)?
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.4).setFill()
+        bounds.fill()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
     }
 }
 
@@ -276,10 +734,12 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     weak var editor: ShotEditor?
     var marks: [Mark] = []
     var draft: Mark?
-    var tool: DrawTool = .rect
+    var tool: DrawTool = .move
     var color: NSColor = .systemRed
     private var textField: NSTextField?
     private var anchor: CGPoint?
+    private var spaceDown = false
+    private var movingPanel = false
 
     init(image: NSImage, pixels: CGSize) {
         self.image = image
@@ -292,8 +752,18 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { false }
 
+    private var wantsMove: Bool { tool == .move || spaceDown }
+
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: tool == .text ? .iBeam : .crosshair)
+        let cursor: NSCursor
+        if wantsMove {
+            cursor = .openHand
+        } else if tool == .text {
+            cursor = .iBeam
+        } else {
+            cursor = .crosshair
+        }
+        addCursorRect(bounds, cursor: cursor)
     }
 
     func fitted() -> NSRect {
@@ -311,8 +781,6 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedWhite: 0.12, alpha: 1).setFill()
-        bounds.fill()
         let rect = fitted()
         image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
         let scale = rect.width / max(pixels.width, 1)
@@ -414,10 +882,17 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         commitText()
+        if wantsMove {
+            movingPanel = true
+            editor?.beginMove(at: NSEvent.mouseLocation)
+            return
+        }
         let point = toImage(convert(event.locationInWindow, from: nil))
         anchor = point
         let width = strokeWidth()
         switch tool {
+        case .move:
+            break
         case .pen:
             draft = .pen([point], color, width)
         case .text:
@@ -430,10 +905,16 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let anchor, tool != .text else { return }
+        if movingPanel {
+            editor?.continueMove(to: NSEvent.mouseLocation)
+            return
+        }
+        guard let anchor, tool != .text, tool != .move else { return }
         let point = toImage(convert(event.locationInWindow, from: nil))
         let width = strokeWidth()
         switch tool {
+        case .move:
+            break
         case .rect:
             draft = .rect(box(anchor, point), color, width)
         case .oval:
@@ -452,6 +933,11 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if movingPanel {
+            movingPanel = false
+            editor?.endMove()
+            return
+        }
         defer {
             anchor = nil
             draft = nil
@@ -470,6 +956,15 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
         }
         marks.append(draft)
         editor?.note("")
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 49 {
+            spaceDown = false
+            window?.invalidateCursorRects(for: self)
+            return
+        }
+        super.keyUp(with: event)
     }
 
     func beginText(at viewPoint: NSPoint) {
@@ -520,6 +1015,11 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 {
+            spaceDown = true
+            window?.invalidateCursorRects(for: self)
+            return
+        }
         guard event.modifierFlags.contains(.command) else {
             super.keyDown(with: event)
             return
@@ -533,6 +1033,6 @@ final class ShotCanvas: NSView, NSTextFieldDelegate {
     }
 }
 
-private func box(_ a: CGPoint, _ b: CGPoint) -> CGRect {
+func box(_ a: CGPoint, _ b: CGPoint) -> CGRect {
     CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
 }
