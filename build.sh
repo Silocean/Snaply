@@ -56,21 +56,11 @@ cat > "$app/Contents/Info.plist" <<'EOF'
 </dict>
 </plist>
 EOF
-# Prefer a stable local cert so Screen Recording TCC survives rebuilds.
-# Apple Development is skipped when revoked (spctl CSSMERR_TP_CERT_REVOKED → launch fails).
-identity=$(security find-identity -p codesigning -v | sed -n 's/.*"\(Snaply Local Codesign\)".*/\1/p' | head -n 1)
-if [[ -z "$identity" ]]; then
-  identity=$(security find-identity -p codesigning -v | sed -n 's/.*"\(Apple Development:[^"]*\)".*/\1/p' | head -n 1)
-fi
-if [[ -n "$identity" ]]; then
-  codesign --force --deep --sign "$identity" --timestamp=none "$app"
-else
-  codesign --force --deep --sign - "$app"
-fi
+# Same as 百特曼计划: ad-hoc. Apple Development certs get revoked and then the app won't launch.
+codesign --force --deep --sign - "$app"
 xattr -cr "$app"
 rm -rf /Applications/Snaply.app
 ditto "$app" /Applications/Snaply.app
-# Keep /Applications signature identical to build output.
-codesign --force --deep --sign "${identity:--}" --timestamp=none /Applications/Snaply.app
+codesign --force --deep --sign - /Applications/Snaply.app
 echo "built $app"
 echo "installed /Applications/Snaply.app"

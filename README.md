@@ -8,7 +8,7 @@
 ./build.sh
 ```
 
-构建结果在 `build.noindex/`，聚焦不会索引它。装到本机的是 `/Applications/Snaply.app`。
+构建结果在 `build.noindex/`，聚焦不会索引它。装到本机的是 `/Applications/Snaply.app`。签名用临时签名，和「百特曼计划」一样，不依赖 Apple Development 证书。
 
 ## 使用
 
